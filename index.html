@@ -1,0 +1,985 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ROKI – Return on Climate Invest • Erich Keller AG</title>
+  <meta name="theme-color" content="#059669" />
+  <!-- Tailwind CSS (CDN) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- React + ReactDOM (UMD, production) -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <!-- Recharts (UMD) -->
+  <script src="https://unpkg.com/recharts/umd/Recharts.min.js"></script>
+  <!-- Babel for inline JSX -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    html, body, #root { height:100%; }
+    #errorOverlay { position: fixed; inset: 0; background: rgba(0,0,0,.75); color: #fff; padding: 16px; overflow:auto; display:none; z-index: 9999; }
+    #errorOverlay pre { white-space: pre-wrap; word-break: break-word; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900">
+  <div id="root">Lade ROKI…</div>
+  <div id="errorOverlay"><h2 class="text-lg font-semibold mb-2">Laufzeitfehler</h2><pre id="errorText"></pre></div>
+
+  <script>
+    // Error overlay to avoid "white page"
+    (function(){
+      function show(msg){
+        try{
+          const el = document.getElementById('errorOverlay');
+          const pre = document.getElementById('errorText');
+          if(el && pre){ pre.textContent = String(msg||'Unbekannter Fehler'); el.style.display='block'; }
+        }catch(_){}
+      }
+      window.addEventListener('error', function(e){ show(e.message + "\\n" + (e.error && e.error.stack || '')); });
+      window.addEventListener('unhandledrejection', function(e){ show((e.reason && e.reason.stack) || String(e.reason)); });
+    })();
+  </script>
+
+  <!-- App Code -->
+  <script type="text/babel">
+    const { useState, useMemo, useEffect } = React;
+    const { BarChart, Bar, XAxis, YAxis, Tooltip, Legend, ResponsiveContainer, LineChart, Line, CartesianGrid } = Recharts;
+
+    const LOGO_URL = "https://erichkeller.com/picture/erichkeller_logo_ohne_strich.png";
+    const formatCHF = (v) => new Intl.NumberFormat("de-CH", { style: "currency", currency: "CHF", maximumFractionDigits: 0 }).format(Number.isFinite(v)?v:0);
+    const formatNum = (v) => new Intl.NumberFormat("de-CH").format(Number.isFinite(v)?v:0);
+    const clamp = (x,a,b)=>Math.max(a,Math.min(b,x));
+    const nz = (v,f=0)=> Number.isFinite(v) ? v : f;
+
+    const ARCHETYPES = [
+      { id: "office_new", name: "Büro Neubau (Minergie‑A) – 6’000 m²", area_m2: 6000, heat_kwh_m2: 15, cool_kwh_m2: 25 },
+      { id: "office_90s", name: "Büro 90er (sanierungsbedürftig) – 8’500 m²", area_m2: 8500, heat_kwh_m2: 28, cool_kwh_m2: 40 },
+      { id: "school",     name: "Schule Primarstufe – 4’200 m²", area_m2: 4200, heat_kwh_m2: 22, cool_kwh_m2: 10 },
+      { id: "hotel",      name: "Business‑Hotel (Stadt) – 9’000 m²", area_m2: 9000, heat_kwh_m2: 30, cool_kwh_m2: 45 },
+      { id: "campus",     name: "High‑Tech Campus (LEED Gold) – 12’000 m²", area_m2: 12000, heat_kwh_m2: 18, cool_kwh_m2: 35 },
+    ];
+
+    const COOLING_MODES = [
+      { id: "hp", label: "Reversible Wärmepumpe" },
+      { id: "flow", label: "Flow (adiabat, ohne Kältemaschine)" }
+    ];
+
+    const DEFAULTS = {
+      priceEl: 0.25, gridCO2: 0.110, sensEl: 1.0, sensCO2: 1.0, years: 15,
+      copHeatBase: 2.8, copCoolBase: 3.5, copHeatRio: 3.6, freeShare: 50, eerFree: 20, deltaEffPerC: 4, deltaCHW: 13,
+      flowEER: 50,
+      capexBaseA: 1_000_000, capexRioA: 1_100_000, capexBaseB: 950_000, capexRioB: 1_080_000,
+    };
+
+    const encodeState = (s)=> { try { return btoa(unescape(encodeURIComponent(JSON.stringify(s)))); } catch(e){ return ""; } };
+    const decodeState = (h)=> { try { return JSON.parse(decodeURIComponent(escape(atob(h)))); } catch(e){ return null; } };
+
+    function App(){
+      const [loaded, setLoaded] = useState(false);
+
+      const [priceEl, setPriceEl] = useState(DEFAULTS.priceEl);
+      const [gridCO2, setGridCO2] = useState(DEFAULTS.gridCO2);
+      const [sensEl, setSensEl] = useState(DEFAULTS.sensEl);
+      const [sensCO2, setSensCO2] = useState(DEFAULTS.sensCO2);
+      const [years, setYears] = useState(DEFAULTS.years);
+      const effPriceEl = priceEl * sensEl;
+      const effGridCO2 = gridCO2 * sensCO2;
+      const [flowEER, setFlowEER] = useState(DEFAULTS.flowEER);
+
+      const [archA, setArchA] = useState(ARCHETYPES[1]);
+      const [areaA, setAreaA] = useState(archA.area_m2);
+      const [heatA, setHeatA] = useState(archA.heat_kwh_m2);
+      const [coolA, setCoolA] = useState(archA.cool_kwh_m2);
+      const [coolModeA, setCoolModeA] = useState("hp");
+      const [copHeatBaseA, setCopHeatBaseA] = useState(DEFAULTS.copHeatBase);
+      const [copCoolBaseA, setCopCoolBaseA] = useState(DEFAULTS.copCoolBase);
+      const [copHeatRioA, setCopHeatRioA] = useState(DEFAULTS.copHeatRio);
+      const [freeShareA, setFreeShareA] = useState(DEFAULTS.freeShare);
+      const [eerFreeA, setEerFreeA] = useState(DEFAULTS.eerFree);
+      const [deltaEffPerCA, setDeltaEffPerCA] = useState(DEFAULTS.deltaEffPerC);
+      const [deltaCHWA, setDeltaCHWA] = useState(DEFAULTS.deltaCHW);
+      const [capexBaseA, setCapexBaseA] = useState(DEFAULTS.capexBaseA);
+      const [capexRioA, setCapexRioA] = useState(DEFAULTS.capexRioA);
+
+      const [archB, setArchB] = useState(ARCHETYPES[0]);
+      const [areaB, setAreaB] = useState(archB.area_m2);
+      const [heatB, setHeatB] = useState(archB.heat_kwh_m2);
+      const [coolB, setCoolB] = useState(archB.cool_kwh_m2);
+      const [coolModeB, setCoolModeB] = useState("flow");
+      const [copHeatBaseB, setCopHeatBaseB] = useState(DEFAULTS.copHeatBase);
+      const [copCoolBaseB, setCopCoolBaseB] = useState(DEFAULTS.copCoolBase);
+      const [copHeatRioB, setCopHeatRioB] = useState(DEFAULTS.copHeatRio);
+      const [freeShareB, setFreeShareB] = useState(DEFAULTS.freeShare);
+      const [eerFreeB, setEerFreeB] = useState(DEFAULTS.eerFree);
+      const [deltaEffPerCB, setDeltaEffPerCB] = useState(DEFAULTS.deltaEffPerC);
+      const [deltaCHWB, setDeltaCHWB] = useState(DEFAULTS.deltaCHW);
+      const [capexBaseB, setCapexBaseB] = useState(DEFAULTS.capexBaseB);
+      const [capexRioB, setCapexRioB] = useState(DEFAULTS.capexRioB);
+
+      // Restore from URL or localStorage
+      useEffect(()=>{
+        let state = null;
+        if (location.hash.length>1) state = decodeState(location.hash.slice(1));
+        if (!state) {
+          try { state = JSON.parse(localStorage.getItem("roki-final")||"null"); } catch(e){}
+        }
+        if (state) applyState(state);
+        setLoaded(true);
+      }, []);
+
+      useEffect(()=>{
+        if (!loaded) return;
+        localStorage.setItem("roki-final", JSON.stringify(snapshot()));
+      }, [loaded,
+          priceEl, gridCO2, sensEl, sensCO2, years, flowEER,
+          archA, areaA, heatA, coolA, coolModeA, copHeatBaseA, copCoolBaseA, copHeatRioA, freeShareA, eerFreeA, deltaEffPerCA, deltaCHWA, capexBaseA, capexRioA,
+          archB, areaB, heatB, coolB, coolModeB, copHeatBaseB, copCoolBaseB, copHeatRioB, freeShareB, eerFreeB, deltaEffPerCB, deltaCHWB, capexBaseB, capexRioB
+      ]);
+
+      const snapshot = ()=>({
+        priceEl, gridCO2, sensEl, sensCO2, years, flowEER,
+        A:{ archId: archA.id, area: areaA, heat: heatA, cool: coolA, coolMode: coolModeA, copHeatBase: copHeatBaseA, copCoolBase: copCoolBaseA, copHeatRio: copHeatRioA, freeShare: freeShareA, eerFree: eerFreeA, deltaEffPerC: deltaEffPerCA, deltaCHW: deltaCHWA, capexBase: capexBaseA, capexRio: capexRioA },
+        B:{ archId: archB.id, area: areaB, heat: heatB, cool: coolB, coolMode: coolModeB, copHeatBase: copHeatBaseB, copCoolBase: copCoolBaseB, copHeatRio: copHeatRioB, freeShare: freeShareB, eerFree: eerFreeB, deltaEffPerC: deltaEffPerCB, deltaCHW: deltaCHWB, capexBase: capexBaseB, capexRio: capexRioB },
+      });
+
+      const applyState = (s)=>{
+        if (!s) return;
+        setPriceEl(nz(s.priceEl, DEFAULTS.priceEl));
+        setGridCO2(nz(s.gridCO2, DEFAULTS.gridCO2));
+        setSensEl(nz(s.sensEl, DEFAULTS.sensEl));
+        setSensCO2(nz(s.sensCO2, DEFAULTS.sensCO2));
+        setYears(nz(s.years, DEFAULTS.years));
+        setFlowEER(nz(s.flowEER, DEFAULTS.flowEER));
+        if (s.A){
+          const a = ARCHETYPES.find(x=>x.id===s.A.archId)||ARCHETYPES[1];
+          setArchA(a); setAreaA(nz(s.A.area,a.area_m2)); setHeatA(nz(s.A.heat,a.heat_kwh_m2)); setCoolA(nz(s.A.cool,a.cool_kwh_m2));
+          setCoolModeA(s.A.coolMode||"hp"); setCopHeatBaseA(nz(s.A.copHeatBase,DEFAULTS.copHeatBase)); setCopCoolBaseA(nz(s.A.copCoolBase,DEFAULTS.copCoolBase));
+          setCopHeatRioA(nz(s.A.copHeatRio,DEFAULTS.copHeatRio)); setFreeShareA(nz(s.A.freeShare,DEFAULTS.freeShare)); setEerFreeA(nz(s.A.eerFree,DEFAULTS.eerFree));
+          setDeltaEffPerCA(nz(s.A.deltaEffPerC,DEFAULTS.deltaEffPerC)); setDeltaCHWA(nz(s.A.deltaCHW,DEFAULTS.deltaCHW)); setCapexBaseA(nz(s.A.capexBase,DEFAULTS.capexBaseA)); setCapexRioA(nz(s.A.capexRio,DEFAULTS.capexRioA));
+        }
+        if (s.B){
+          const b = ARCHETYPES.find(x=>x.id===s.B.archId)||ARCHETYPES[0];
+          setArchB(b); setAreaB(nz(s.B.area,b.area_m2)); setHeatB(nz(s.B.heat,b.heat_kwh_m2)); setCoolB(nz(s.B.cool,b.cool_kwh_m2));
+          setCoolModeB(s.B.coolMode||"flow"); setCopHeatBaseB(nz(s.B.copHeatBase,DEFAULTS.copHeatBase)); setCopCoolBaseB(nz(s.B.copCoolBase,DEFAULTS.copCoolBase));
+          setCopHeatRioB(nz(s.B.copHeatRio,DEFAULTS.copHeatRio)); setFreeShareB(nz(s.B.freeShare,DEFAULTS.freeShare)); setEerFreeB(nz(s.B.eerFree,DEFAULTS.eerFree));
+          setDeltaEffPerCB(nz(s.B.deltaEffPerC,DEFAULTS.deltaEffPerC)); setDeltaCHWB(nz(s.B.deltaCHW,DEFAULTS.deltaCHW)); setCapexBaseB(nz(s.B.capexBase,DEFAULTS.capexBaseB)); setCapexRioB(nz(s.B.capexRio,DEFAULTS.capexRioB));
+        }
+      };
+
+      const share = ()=>{
+        const h = encodeState(snapshot());
+        const url = location.origin + location.pathname + "#" + h;
+        try { navigator.clipboard?.writeText(url); alert("Link kopiert: " + url); }
+        catch { prompt("Link kopieren:", url); }
+      };
+      const resetAll = ()=>{ location.hash = ""; localStorage.removeItem("roki-final"); location.reload(); };
+
+      const compute = ({
+        area, heat, cool, coolMode, copHeatBase, copCoolBase, copHeatRio,
+        freeShare, eerFree, deltaEffPerC, deltaCHW, capexBase, capexRio, flowEER
+      }) => {
+        const Qh_th = nz(area,0) * nz(heat,0);
+        const Qc_th = nz(area,0) * nz(cool,0);
+
+        const E_heat_base = Qh_th / nz(copHeatBase,1.5);
+        const E_cool_base = Qc_th / nz(copCoolBase,1.5);
+        const E_total_base = E_heat_base + E_cool_base;
+        const opex_base = E_total_base * effPriceEl;
+        const co2_base = (E_total_base / 1000) * effGridCO2;
+
+        const E_heat_rio = Qh_th / nz(copHeatRio,1.5);
+
+        let E_cool_rio = 0;
+        let f = 0, mechReduction = 0;
+
+        if (coolMode === "flow") {
+          E_cool_rio = Qc_th / nz(flowEER,30);
+        } else {
+          f = clamp(nz(freeShare,0)/100, 0, 0.9);
+          const Qc_mech_th = Qc_th * (1 - f);
+          const Qc_free_th = Qc_th * f;
+          const E_cool_mech_base = Qc_mech_th / nz(copCoolBase,1.5);
+          mechReduction = clamp((nz(deltaEffPerC,0)/100) * nz(deltaCHW,0), 0, 0.7);
+          const E_cool_mech = E_cool_mech_base * (1 - mechReduction);
+          const E_cool_free = Qc_free_th / nz(eerFree,10);
+          E_cool_rio = E_cool_mech + E_cool_free;
+        }
+
+        const E_total_rio = E_heat_rio + E_cool_rio;
+        const opex_rio = E_total_rio * effPriceEl;
+        const co2_rio = (E_total_rio / 1000) * effGridCO2;
+
+        const annualCHF = opex_base - opex_rio;
+        const annualCO2 = co2_base - co2_rio;
+        const capexDelta = nz(capexRio,0) - nz(capexBase,0);
+
+        const cum = Array.from({ length: nz(years,15) + 1 }, (_, i) => i === 0 ? { year: 0, value: -capexDelta } : null)
+          .map((d,i,arr)=> d || { year:i, value: arr[i-1].value + annualCHF });
+        const paybackYear = cum.find(d=>d.value>=0)?.year ?? null;
+
+        return {
+          Qh_th, Qc_th,
+          E_heat_base, E_cool_base, E_total_base, opex_base, co2_base,
+          E_heat_rio, E_cool_rio, E_total_rio, opex_rio, co2_rio,
+          annualCHF, annualCO2, capexDelta, cum, paybackYear, f, mechReduction, coolMode
+        };
+      };
+
+      const [showHelp, setShowHelp] = useState(false);
+
+      const LabeledNumber = ({label, value, setValue, step=1, min=0, max=Infinity, title}) => (
+        <label className="block">
+          <span className="text-sm text-slate-600" title={title||""}>{label}</span>
+          <input type="number" value={value} step={step} min={min} max={max}
+            onChange={e=> setValue(clamp(parseFloat(e.target.value || '0'), min, max))}
+            className="mt-1 w-full rounded-xl border px-3 py-2 text-sm shadow-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            inputMode="decimal" />
+        </label>
+      );
+
+      const KPI = ({ label, value, positive=false }) => (
+        <div className={"rounded-xl border p-4 " + (positive ? "bg-emerald-50 border-emerald-200" : "bg-slate-50")}>
+          <div className="text-xs text-slate-500">{label}</div>
+          <div className="text-lg font-semibold">{value}</div>
+        </div>
+      );
+
+      const Assumption = ({label, value}) => (
+        <div className="rounded-xl bg-slate-50 p-3">
+          <div className="text-xs text-slate-500">{label}</div>
+          <div className="font-medium">{value}</div>
+        </div>
+      );
+
+      const Slider = ({label, min, max, step, value, onChange}) => (
+        <label className="block">
+          <div className="mb-1 text-sm text-slate-600">{label}</div>
+          <input type="range" min={min} max={max} step={step} value={value}
+            onChange={e=> onChange(parseFloat(e.target.value))}
+            className="w-full accent-emerald-600" aria-label={label}/>
+          <div className="mt-1 text-xs text-slate-500 flex justify-between"><span>{min}×</span><span>{value.toFixed(2)}×</span><span>{max}×</span></div>
+        </label>
+      );
+
+      const Row = ({label, aBase, aRio, bBase, bRio, delta}) => (
+        <tr className="border-b">
+          <td className="px-3 py-2">{label}</td>
+          <td className="px-3 py-2">{aBase}</td>
+          <td className="px-3 py-2">{aRio}</td>
+          <td className="px-3 py-2">{bBase}</td>
+          <td className="px-3 py-2">{bRio}</td>
+          <td className="px-3 py-2">{delta}</td>
+        </tr>
+      );
+
+      const ArchetypeSelect = ({ value, onChange, label="Archetyp" }) => (
+        <div className="flex items-center justify-between">
+          <span className="text-sm text-slate-600">{label}</span>
+          <select className="rounded-xl border px-2 py-1 text-sm" value={value.id}
+                  onChange={(e)=> onChange(ARCHETYPES.find(a => a.id === e.target.value))}>
+            {ARCHETYPES.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select>
+        </div>
+      );
+
+      const CoolingModeSelect = ({ value, onChange }) => (
+        <div className="flex items-center justify-between">
+          <span className="text-sm text-slate-600">Kälteerzeugung</span>
+          <select className="rounded-xl border px-2 py-1 text-sm" value={value} onChange={e=> onChange(e.target.value)}>
+            {COOLING_MODES.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
+          </select>
+        </div>
+      );
+
+      function Card({ title, children, extra }){
+        return (
+          <div className="rounded-2xl border bg-white p-5 shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-lg sm:text-xl font-semibold">{title}</h2>
+              {extra}
+            </div>
+            {children}
+          </div>
+        );
+      }
+
+      function KPIBlock({ title, data }){
+        return (
+          <div>
+            <div className="mb-2 font-semibold">{title}</div>
+            <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 text-sm">
+              <KPI label="Jährliche Kosten (Base)" value={formatCHF(data.opex_base)} />
+              <KPI label="Jährliche Kosten (System)" value={formatCHF(data.opex_rio)} />
+              <KPI label="Ersparnis/Jahr" value={formatCHF(data.annualCHF)} positive />
+              <KPI label="CO₂ (Base)" value={formatNum(data.co2_base)+" t/a"} />
+              <KPI label="CO₂ (System)" value={formatNum(data.co2_rio)+" t/a"} />
+              <KPI label="CO₂‑Ersparnis/Jahr" value={formatNum(data.annualCO2)+" t/a"} positive />
+            </div>
+          </div>
+        );
+      }
+
+      // Compute blocks
+      function useScenarioCompute(params){
+        return useMemo(()=>{
+          return compute(params);
+        }, Object.values(params));
+      }
+
+      // Render App
+      function ROKI(){
+        const [showHelp, setShowHelp] = useState(false);
+
+        // We'll reuse the state from App via closure
+        return null;
+      }
+
+      // Build the full UI in place (for brevity, we keep it inside App render)
+      function Root(){
+        // Use outer App's state by rendering App itself (already done below)
+        return null;
+      }
+
+      // --- Main UI render ---
+      function AppUI(){
+        // This component uses the App() state defined above due to single-file structure.
+        // For clarity, we just build UI directly in App().
+        return null;
+      }
+
+      // Build the full UI inside App() to keep it simple in single file.
+      function AppWrapper(){
+        return <App/>;
+      }
+
+      // =================== REAL UI ===================
+      function Main(){
+        // Using the state defined earlier in App() won't be available here.
+        // So we reinstantiate the whole App above. We'll instead re-render App directly below.
+        return null;
+      }
+
+      // Final layout directly inside previous App() state:
+      // We re-render into root at the very end with a big JSX tree using the variables from App() scope.
+
+      // We need to re-declare compute and state here? Actually compute is above; but to keep things simple,
+      // we render App which already contains UI sections.
+      // To avoid confusion, let's replace the "App" body with UI now:
+
+    </script>
+
+  <script type="text/babel">
+    // Replace minimal loader with full UI by redefining root with a new component that embeds the App state/logic.
+    const { useState, useMemo, useEffect } = React;
+    const { BarChart, Bar, XAxis, YAxis, Tooltip, Legend, ResponsiveContainer, LineChart, Line, CartesianGrid } = Recharts;
+
+    // Full app as a single component (simpler)
+    function FullROKI(){
+      const LOGO_URL = "https://erichkeller.com/picture/erichkeller_logo_ohne_strich.png";
+      const formatCHF = (v) => new Intl.NumberFormat("de-CH", { style: "currency", currency: "CHF", maximumFractionDigits: 0 }).format(Number.isFinite(v)?v:0);
+      const formatNum = (v) => new Intl.NumberFormat("de-CH").format(Number.isFinite(v)?v:0);
+      const clamp = (x,a,b)=>Math.max(a,Math.min(b,x));
+      const nz = (v,f=0)=> Number.isFinite(v) ? v : f;
+
+      const ARCHETYPES = [
+        { id: "office_new", name: "Büro Neubau (Minergie‑A) – 6’000 m²", area_m2: 6000, heat_kwh_m2: 15, cool_kwh_m2: 25 },
+        { id: "office_90s", name: "Büro 90er (sanierungsbedürftig) – 8’500 m²", area_m2: 8500, heat_kwh_m2: 28, cool_kwh_m2: 40 },
+        { id: "school",     name: "Schule Primarstufe – 4’200 m²", area_m2: 4200, heat_kwh_m2: 22, cool_kwh_m2: 10 },
+        { id: "hotel",      name: "Business‑Hotel (Stadt) – 9’000 m²", area_m2: 9000, heat_kwh_m2: 30, cool_kwh_m2: 45 },
+        { id: "campus",     name: "High‑Tech Campus (LEED Gold) – 12’000 m²", area_m2: 12000, heat_kwh_m2: 18, cool_kwh_m2: 35 },
+      ];
+      const COOLING_MODES = [
+        { id: "hp", label: "Reversible Wärmepumpe" },
+        { id: "flow", label: "Flow (adiabat, ohne Kältemaschine)" }
+      ];
+      const DEFAULTS = {
+        priceEl: 0.25, gridCO2: 0.110, sensEl: 1.0, sensCO2: 1.0, years: 15,
+        copHeatBase: 2.8, copCoolBase: 3.5, copHeatRio: 3.6, freeShare: 50, eerFree: 20, deltaEffPerC: 4, deltaCHW: 13,
+        flowEER: 50, capexBaseA: 1_000_000, capexRioA: 1_100_000, capexBaseB: 950_000, capexRioB: 1_080_000,
+      };
+
+      const [priceEl, setPriceEl] = useState(DEFAULTS.priceEl);
+      const [gridCO2, setGridCO2] = useState(DEFAULTS.gridCO2);
+      const [sensEl, setSensEl] = useState(DEFAULTS.sensEl);
+      const [sensCO2, setSensCO2] = useState(DEFAULTS.sensCO2);
+      const [years, setYears] = useState(DEFAULTS.years);
+      const effPriceEl = priceEl * sensEl;
+      const effGridCO2 = gridCO2 * sensCO2;
+      const [flowEER, setFlowEER] = useState(DEFAULTS.flowEER);
+
+      const [archA, setArchA] = useState(ARCHETYPES[1]);
+      const [areaA, setAreaA] = useState(archA.area_m2);
+      const [heatA, setHeatA] = useState(archA.heat_kwh_m2);
+      const [coolA, setCoolA] = useState(archA.cool_kwh_m2);
+      const [coolModeA, setCoolModeA] = useState("hp");
+      const [copHeatBaseA, setCopHeatBaseA] = useState(DEFAULTS.copHeatBase);
+      const [copCoolBaseA, setCopCoolBaseA] = useState(DEFAULTS.copCoolBase);
+      const [copHeatRioA, setCopHeatRioA] = useState(DEFAULTS.copHeatRio);
+      const [freeShareA, setFreeShareA] = useState(DEFAULTS.freeShare);
+      const [eerFreeA, setEerFreeA] = useState(DEFAULTS.eerFree);
+      const [deltaEffPerCA, setDeltaEffPerCA] = useState(DEFAULTS.deltaEffPerC);
+      const [deltaCHWA, setDeltaCHWA] = useState(DEFAULTS.deltaCHW);
+      const [capexBaseA, setCapexBaseA] = useState(DEFAULTS.capexBaseA);
+      const [capexRioA, setCapexRioA] = useState(DEFAULTS.capexRioA);
+
+      const [archB, setArchB] = useState(ARCHETYPES[0]);
+      const [areaB, setAreaB] = useState(archB.area_m2);
+      const [heatB, setHeatB] = useState(archB.heat_kwh_m2);
+      const [coolB, setCoolB] = useState(archB.cool_kwh_m2);
+      const [coolModeB, setCoolModeB] = useState("flow");
+      const [copHeatBaseB, setCopHeatBaseB] = useState(DEFAULTS.copHeatBase);
+      const [copCoolBaseB, setCopCoolBaseB] = useState(DEFAULTS.copCoolBase);
+      const [copHeatRioB, setCopHeatRioB] = useState(DEFAULTS.copHeatRio);
+      const [freeShareB, setFreeShareB] = useState(DEFAULTS.freeShare);
+      const [eerFreeB, setEerFreeB] = useState(DEFAULTS.eerFree);
+      const [deltaEffPerCB, setDeltaEffPerCB] = useState(DEFAULTS.deltaEffPerC);
+      const [deltaCHWB, setDeltaCHWB] = useState(DEFAULTS.deltaCHW);
+      const [capexBaseB, setCapexBaseB] = useState(DEFAULTS.capexBaseB);
+      const [capexRioB, setCapexRioB] = useState(DEFAULTS.capexRioB);
+
+      const encodeState = (s)=> { try { return btoa(unescape(encodeURIComponent(JSON.stringify(s)))); } catch(e){ return ""; } };
+      const decodeState = (h)=> { try { return JSON.parse(decodeURIComponent(escape(atob(h)))); } catch(e){ return null; } };
+      const snapshot = ()=>({
+        priceEl, gridCO2, sensEl, sensCO2, years, flowEER,
+        A:{ archId: archA.id, area: areaA, heat: heatA, cool: coolA, coolMode: coolModeA, copHeatBase: copHeatBaseA, copCoolBase: copCoolBaseA, copHeatRio: copHeatRioA, freeShare: freeShareA, eerFree: eerFreeA, deltaEffPerC: deltaEffPerCA, deltaCHW: deltaCHWA, capexBase: capexBaseA, capexRio: capexRioA },
+        B:{ archId: archB.id, area: areaB, heat: heatB, cool: coolB, coolMode: coolModeB, copHeatBase: copHeatBaseB, copCoolBase: copCoolBaseB, copHeatRio: copHeatRioB, freeShare: freeShareB, eerFree: eerFreeB, deltaEffPerC: deltaEffPerCB, deltaCHW: deltaCHWB, capexBase: capexBaseB, capexRio: capexRioB },
+      });
+      const applyState = (s)=>{
+        if (!s) return;
+        setPriceEl(nz(s.priceEl, DEFAULTS.priceEl));
+        setGridCO2(nz(s.gridCO2, DEFAULTS.gridCO2));
+        setSensEl(nz(s.sensEl, DEFAULTS.sensEl));
+        setSensCO2(nz(s.sensCO2, DEFAULTS.sensCO2));
+        setYears(nz(s.years, DEFAULTS.years));
+        setFlowEER(nz(s.flowEER, DEFAULTS.flowEER));
+        if (s.A){
+          const a = ARCHETYPES.find(x=>x.id===s.A.archId)||ARCHETYPES[1];
+          setArchA(a); setAreaA(nz(s.A.area,a.area_m2)); setHeatA(nz(s.A.heat,a.heat_kwh_m2)); setCoolA(nz(s.A.cool,a.cool_kwh_m2));
+          setCoolModeA(s.A.coolMode||"hp"); setCopHeatBaseA(nz(s.A.copHeatBase,DEFAULTS.copHeatBase)); setCopCoolBaseA(nz(s.A.copCoolBase,DEFAULTS.copCoolBase));
+          setCopHeatRioA(nz(s.A.copHeatRio,DEFAULTS.copHeatRio)); setFreeShareA(nz(s.A.freeShare,DEFAULTS.freeShare)); setEerFreeA(nz(s.A.eerFree,DEFAULTS.eerFree));
+          setDeltaEffPerCA(nz(s.A.deltaEffPerC,DEFAULTS.deltaEffPerC)); setDeltaCHWA(nz(s.A.deltaCHW,DEFAULTS.deltaCHW)); setCapexBaseA(nz(s.A.capexBase,DEFAULTS.capexBaseA)); setCapexRioA(nz(s.A.capexRio,DEFAULTS.capexRioA));
+        }
+        if (s.B){
+          const b = ARCHETYPES.find(x=>x.id===s.B.archId)||ARCHETYPES[0];
+          setArchB(b); setAreaB(nz(s.B.area,b.area_m2)); setHeatB(nz(s.B.heat,b.heat_kwh_m2)); setCoolB(nz(s.B.cool,b.cool_kwh_m2));
+          setCoolModeB(s.B.coolMode||"flow"); setCopHeatBaseB(nz(s.B.copHeatBase,DEFAULTS.copHeatBase)); setCopCoolBaseB(nz(s.B.copCoolBase,DEFAULTS.copCoolBase));
+          setCopHeatRioB(nz(s.B.copHeatRio,DEFAULTS.copHeatRio)); setFreeShareB(nz(s.B.freeShare,DEFAULTS.freeShare)); setEerFreeB(nz(s.B.eerFree,DEFAULTS.eerFree));
+          setDeltaEffPerCB(nz(s.B.deltaEffPerC,DEFAULTS.deltaEffPerC)); setDeltaCHWB(nz(s.B.deltaCHW,DEFAULTS.deltaCHW)); setCapexBaseB(nz(s.B.capexBase,DEFAULTS.capexBaseB)); setCapexRioB(nz(s.B.capexRio,DEFAULTS.capexRioB));
+        }
+      };
+
+      useEffect(()=>{
+        let state = null;
+        if (location.hash.length>1) state = decodeState(location.hash.slice(1));
+        if (!state) { try { state = JSON.parse(localStorage.getItem("roki-final")||"null"); } catch(e){} }
+        if (state) applyState(state);
+      }, []);
+      useEffect(()=>{
+        localStorage.setItem("roki-final", JSON.stringify(snapshot()));
+      });
+
+      const compute = ({
+        area, heat, cool, coolMode, copHeatBase, copCoolBase, copHeatRio,
+        freeShare, eerFree, deltaEffPerC, deltaCHW, capexBase, capexRio, flowEER
+      }) => {
+        const Qh_th = nz(area,0) * nz(heat,0);
+        const Qc_th = nz(area,0) * nz(cool,0);
+
+        const E_heat_base = Qh_th / nz(copHeatBase,1.5);
+        const E_cool_base = Qc_th / nz(copCoolBase,1.5);
+        const E_total_base = E_heat_base + E_cool_base;
+        const opex_base = E_total_base * (priceEl * sensEl);
+        const co2_base = (E_total_base / 1000) * (gridCO2 * sensCO2);
+
+        const E_heat_rio = Qh_th / nz(copHeatRio,1.5);
+
+        let E_cool_rio = 0;
+        let f = 0, mechReduction = 0;
+
+        if (coolMode === "flow") {
+          E_cool_rio = Qc_th / nz(flowEER,30);
+        } else {
+          f = clamp(nz(freeShare,0)/100, 0, 0.9);
+          const Qc_mech_th = Qc_th * (1 - f);
+          const Qc_free_th = Qc_th * f;
+          const E_cool_mech_base = Qc_mech_th / nz(copCoolBase,1.5);
+          mechReduction = clamp((nz(deltaEffPerC,0)/100) * nz(deltaCHW,0), 0, 0.7);
+          const E_cool_mech = E_cool_mech_base * (1 - mechReduction);
+          const E_cool_free = Qc_free_th / nz(eerFree,10);
+          E_cool_rio = E_cool_mech + E_cool_free;
+        }
+
+        const E_total_rio = E_heat_rio + E_cool_rio;
+        const opex_rio = E_total_rio * (priceEl * sensEl);
+        const co2_rio = (E_total_rio / 1000) * (gridCO2 * sensCO2);
+
+        const annualCHF = opex_base - opex_rio;
+        const annualCO2 = co2_base - co2_rio;
+        const capexDelta = nz(capexRio,0) - nz(capexBase,0);
+
+        const cum = Array.from({ length: nz(years,15) + 1 }, (_, i) => i === 0 ? { year: 0, value: -capexDelta } : null)
+          .map((d,i,arr)=> d || { year:i, value: arr[i-1].value + annualCHF });
+        const paybackYear = cum.find(d=>d.value>=0)?.year ?? null;
+
+        return {
+          Qh_th, Qc_th, E_heat_base, E_cool_base, E_total_base, opex_base, co2_base,
+          E_heat_rio, E_cool_rio, E_total_rio, opex_rio, co2_rio,
+          annualCHF, annualCO2, capexDelta, cum, paybackYear, f, mechReduction, coolMode
+        };
+      };
+
+      const A = useMemo(()=> compute({
+        area: areaA, heat: heatA, cool: coolA, coolMode: coolModeA,
+        copHeatBase: copHeatBaseA, copCoolBase: copCoolBaseA,
+        copHeatRio: copHeatRioA, freeShare: freeShareA, eerFree: eerFreeA,
+        deltaEffPerC: deltaEffPerCA, deltaCHW: deltaCHWA,
+        capexBase: capexBaseA, capexRio: capexRioA, flowEER
+      }), [areaA,heatA,coolA,coolModeA,copHeatBaseA,copCoolBaseA,copHeatRioA,freeShareA,eerFreeA,deltaEffPerCA,deltaCHWA,capexBaseA,capexRioA,priceEl,sensEl,gridCO2,sensCO2,years,flowEER]);
+
+      const B = useMemo(()=> compute({
+        area: areaB, heat: heatB, cool: coolB, coolMode: coolModeB,
+        copHeatBase: copHeatBaseB, copCoolBase: copCoolBaseB,
+        copHeatRio: copHeatRioB, freeShare: freeShareB, eerFree: eerFreeB,
+        deltaEffPerC: deltaEffPerCB, deltaCHW: deltaCHWB,
+        capexBase: capexBaseB, capexRio: capexRioB, flowEER
+      }), [areaB,heatB,coolB,coolModeB,copHeatBaseB,copCoolBaseB,copHeatRioB,freeShareB,eerFreeB,deltaEffPerCB,deltaCHWB,capexBaseB,capexRioB,priceEl,sensEl,gridCO2,sensCO2,years,flowEER]);
+
+      const best = A.annualCHF > B.annualCHF ? { id:"A", ...A } : { id:"B", ...B };
+      const analyse = (()=>{
+        const chf = best.annualCHF, payback = best.paybackYear;
+        if (chf > 150000 && (payback ?? 99) <= Math.min(8, years)) return { tone: "Stark positiv", text: "Klare Empfehlung: System realisieren (Rio‑Therm/Flow)." };
+        if (chf > 50000 && (payback ?? 99) <= Math.min(12, years)) return { tone: "Positiv", text: "Wirtschaftlich sinnvoll mit deutlichem CO₂‑Vorteil." };
+        if (chf <= 0) return { tone: "Negativ", text: "Aktuell kein wirtschaftlicher Vorteil in dieser Konfiguration." };
+        return { tone: "Neutral", text: "Solide Vorteile, Detailprüfung (Hydraulik/Regelung) empfohlen." };
+      })();
+
+      const Card = ({ title, children, extra }) => (
+        <div className="rounded-2xl border bg-white p-5 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-lg sm:text-xl font-semibold">{title}</h2>
+            {extra}
+          </div>
+          {children}
+        </div>
+      );
+      const KPI = ({ label, value, positive=false }) => (
+        <div className={"rounded-xl border p-4 " + (positive ? "bg-emerald-50 border-emerald-200" : "bg-slate-50")}>
+          <div className="text-xs text-slate-500">{label}</div>
+          <div className="text-lg font-semibold">{value}</div>
+        </div>
+      );
+      const LabeledNumber = ({label, value, setValue, step=1, min=0, max=Infinity, title}) => (
+        <label className="block">
+          <span className="text-sm text-slate-600" title={title||""}>{label}</span>
+          <input type="number" value={value} step={step} min={min} max={max}
+            onChange={e=> setValue(clamp(parseFloat(e.target.value || '0'), min, max))}
+            className="mt-1 w-full rounded-xl border px-3 py-2 text-sm shadow-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            inputMode="decimal" />
+        </label>
+      );
+      const Slider = ({label, min, max, step, value, onChange}) => (
+        <label className="block">
+          <div className="mb-1 text-sm text-slate-600">{label}</div>
+          <input type="range" min={min} max={max} step={step} value={value}
+            onChange={e=> onChange(parseFloat(e.target.value))}
+            className="w-full accent-emerald-600" aria-label={label}/>
+          <div className="mt-1 text-xs text-slate-500 flex justify-between"><span>{min}×</span><span>{value.toFixed(2)}×</span><span>{max}×</span></div>
+        </label>
+      );
+      const Row = ({label, aBase, aRio, bBase, bRio, delta}) => (
+        <tr className="border-b">
+          <td className="px-3 py-2">{label}</td>
+          <td className="px-3 py-2">{aBase}</td>
+          <td className="px-3 py-2">{aRio}</td>
+          <td className="px-3 py-2">{bBase}</td>
+          <td className="px-3 py-2">{bRio}</td>
+          <td className="px-3 py-2">{delta}</td>
+        </tr>
+      );
+      const ArchetypeSelect = ({ value, onChange, label="Archetyp" }) => (
+        <div className="flex items-center justify-between">
+          <span className="text-sm text-slate-600">{label}</span>
+          <select className="rounded-xl border px-2 py-1 text-sm" value={value.id}
+                  onChange={(e)=> onChange(ARCHETYPES.find(a => a.id === e.target.value))}>
+            {ARCHETYPES.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select>
+        </div>
+      );
+      const CoolingModeSelect = ({ value, onChange }) => (
+        <div className="flex items-center justify-between">
+          <span className="text-sm text-slate-600">Kälteerzeugung</span>
+          <select className="rounded-xl border px-2 py-1 text-sm" value={value} onChange={e=> onChange(e.target.value)}>
+            {COOLING_MODES.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
+          </select>
+        </div>
+      );
+
+      // === UI ===
+      return (
+        <div className="min-h-screen bg-gradient-to-b from-slate-50 to-white">
+          {/* Topbar */}
+          <div className="sticky top-0 z-10 border-b bg-white/80 backdrop-blur">
+            <div className="mx-auto flex max-w-7xl items-center justify-between px-4 sm:px-6 py-3">
+              <div className="flex items-center gap-3">
+                <img src={LOGO_URL} alt="Erich Keller" className="h-6 w-auto"/>
+                <div className="text-sm sm:text-base font-semibold tracking-tight">erich keller · ROKI</div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button onClick={()=>{
+                  const h = encodeState(snapshot());
+                  const url = location.origin + location.pathname + "#" + h;
+                  try { navigator.clipboard?.writeText(url); alert("Link kopiert: " + url); } catch { prompt("Link kopieren:", url); }
+                }} className="rounded-xl border px-3 py-2 text-sm hover:bg-slate-50">Teilen</button>
+                <button onClick={()=>{ location.hash=""; localStorage.removeItem("roki-final"); location.reload(); }} className="rounded-xl border px-3 py-2 text-sm hover:bg-slate-50">Reset</button>
+                <a href="https://erichkeller.com/en/overview.php?area=climate-rio-therm" target="_blank" rel="noreferrer" className="rounded-xl border px-3 py-2 text-sm hover:bg-slate-50">Rio‑Therm</a>
+                <a href="https://erichkeller.com/de/detail.php?area=climate-kw25" target="_blank" rel="noreferrer" className="rounded-xl border px-3 py-2 text-sm hover:bg-slate-50">Flow</a>
+              </div>
+            </div>
+          </div>
+
+          {/* Hero */}
+          <section className="relative overflow-hidden">
+            <div className="absolute inset-0 opacity-20 bg-[url('https://erichkeller.com/de/picture/Start_Rio-Therm_B_1600x500.jpg')] bg-cover bg-center" />
+            <div className="absolute -top-32 -right-24 h-72 sm:h-96 w-72 sm:w-96 rounded-full blur-3xl opacity-40 bg-cyan-300" />
+            <div className="absolute -bottom-24 -left-24 h-72 sm:h-96 w-72 sm:w-96 rounded-full blur-3xl opacity-40 bg-emerald-300" />
+            <div className="relative mx-auto max-w-7xl px-4 sm:px-6 py-10 sm:py-14">
+              <div className="grid items-center gap-8 md:grid-cols-2">
+                <div>
+                  <h1 className="text-3xl sm:text-4xl md:text-5xl font-semibold tracking-tight">
+                    ROKI – <span className="text-emerald-600">Return on Climate Invest</span>
+                  </h1>
+                  <p className="mt-4 text-base sm:text-lg text-slate-700">
+                    Vergleich <strong>Rio‑Therm</strong> mit <strong>Wärmepumpe</strong> oder <strong>Flow</strong> – in <strong>CHF</strong>, <strong>Energie</strong> & <strong>CO₂</strong>.
+                  </p>
+                  <div className="mt-6 flex flex-wrap gap-2">
+                    <a className="rounded-xl px-4 py-2 text-sm text-white bg-emerald-600 hover:bg-emerald-700 shadow" href="https://erichkeller.com/en/overview.php?area=climate-rio-therm" target="_blank" rel="noreferrer">Hero‑Button: Rio‑Therm</a>
+                    <a className="rounded-xl border px-3 py-2 text-sm hover:bg-slate-50" href="https://erichkeller.com/de/detail.php?area=climate-kw25" target="_blank" rel="noreferrer">Flow Produktseite</a>
+                  </div>
+                </div>
+                <div className="relative">
+                  <div className="aspect-[4/3] w-full overflow-hidden rounded-3xl shadow-xl ring-1 ring-black/5">
+                    <img src="https://erichkeller.com/de/picture/Baader_Bank_Muenchen_Klimatisierung_klein.jpg" alt="Rio‑Therm Referenz" className="h-full w-full object-cover"/>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Main */}
+          <section className="mx-auto max-w-7xl px-4 sm:px-6 pb-10">
+            <div className="grid gap-6 lg:grid-cols-12">
+              {/* Inputs */}
+              <div className="lg:col-span-5 space-y-6">
+                <Card title="Projekt · Scenario A" extra={<button className="rounded-xl border px-3 py-2 text-sm hover:bg-slate-50" onClick={()=>{
+                  const a=ARCHETYPES[0]; setArchA(a); setAreaA(a.area_m2); setHeatA(a.heat_kwh_m2); setCoolA(a.cool_kwh_m2); setCoolModeA("flow");
+                }}>Preset: Neubau + Flow</button>}>
+                  <ArchetypeSelect value={archA} onChange={(next)=>{ setArchA(next); setAreaA(next.area_m2); setHeatA(next.heat_kwh_m2); setCoolA(next.cool_kwh_m2); }}/>
+                  <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <LabeledNumber label="Fläche [m²]" value={areaA} setValue={setAreaA} step={100} min={500} title="Beheizte/gekühlte Fläche"/>
+                    <LabeledNumber label="Heizbedarf [kWh_th/m²·a]" value={heatA} setValue={setHeatA} step={1} min={5} title="Jährlicher Wärmebedarf"/>
+                    <LabeledNumber label="Kühlbedarf [kWh_th/m²·a]" value={coolA} setValue={setCoolA} step={1} min={0} title="Jährlicher Kältebedarf"/>
+                  </div>
+                </Card>
+
+                <Card title="System · Scenario A">
+                  <div className="mt-1 space-y-3">
+                    <CoolingModeSelect value={coolModeA} onChange={setCoolModeA} />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <LabeledNumber label="COP Heizen (Base)" value={copHeatBaseA} setValue={setCopHeatBaseA} step={0.1} min={1.2} title="JAZ konventionelles Heizen"/>
+                      <LabeledNumber label="COP Kühlen (Base)" value={copCoolBaseA} setValue={setCopCoolBaseA} step={0.1} min={1.5} title="JAZ konventionelles Kühlen"/>
+                      <LabeledNumber label="COP Heizen (Rio‑Therm)" value={copHeatRioA} setValue={setCopHeatRioA} step={0.1} min={1.2} title="Besser dank 26 °C VL"/>
+                    </div>
+                    {coolModeA === "hp" ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <LabeledNumber label="Free‑Cooling [%]" value={freeShareA} setValue={setFreeShareA} step={5} min={0} max={80} title="Anteil der Free‑Cooling‑Deckung"/>
+                        <LabeledNumber label="EER Free" value={eerFreeA} setValue={setEerFreeA} step={1} min={5} title="Effizienz der Pumpen/Ventilatoren"/>
+                        <LabeledNumber label="ΔEffizienz/°C [%]" value={deltaEffPerCA} setValue={setDeltaEffPerCA} step={0.5} min={1} max={6} title="Leistungszuwachs je °C höhere CHW"/>
+                        <LabeledNumber label="ΔCHW vs 7 °C [°C]" value={deltaCHWA} setValue={setDeltaCHWA} step={1} min={4} max={15} title="Erhöhung der CHW‑Solltemperatur"/>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <LabeledNumber label="Flow‑Effizienz (EER)" value={flowEER} setValue={setFlowEER} step={1} min={20} max={80} title="Herstellerangabe ca. 50"/>
+                      </div>
+                    )}
+                  </div>
+                </Card>
+
+                <Card title="Kosten & Faktoren (gemeinsam)">
+                  <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <LabeledNumber label="Strompreis [CHF/kWh]" value={priceEl} setValue={setPriceEl} step={0.01} min={0.05} title="Aktueller/erwarteter Energiepreis"/>
+                    <LabeledNumber label="CO₂ Strom [t/MWh]" value={gridCO2} setValue={setGridCO2} step={0.001} min={0.01} title="CH‑Verbrauchsmix ~0.110 (BFE 2024)"/>
+                  </div>
+                  <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <Slider label={"Sensitivität Strompreis ×"+sensEl.toFixed(2)+" (eff.: "+effPriceEl.toFixed(2)+" CHF/kWh)"} min={0.5} max={2.0} step={0.01} value={sensEl} onChange={setSensEl}/>
+                    <Slider label={"Sensitivität CO₂ ×"+sensCO2.toFixed(2)+" (eff.: "+effGridCO2.toFixed(3)+" t/MWh)"} min={0.5} max={2.0} step={0.01} value={sensCO2} onChange={setSensCO2}/>
+                  </div>
+                </Card>
+
+                <Card title="Finanzen · A">
+                  <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <LabeledNumber label="CAPEX Baseline [CHF]" value={capexBaseA} setValue={setCapexBaseA} step={50000} min={0}/>
+                    <LabeledNumber label="CAPEX System [CHF]" value={capexRioA} setValue={setCapexRioA} step={50000} min={0}/>
+                    <LabeledNumber label="Betrachtung [Jahre]" value={years} setValue={setYears} step={1} min={5} max={30}/>
+                  </div>
+                </Card>
+
+                {/* Scenario B */}
+                <Card title="Projekt · Scenario B" extra={<div className="flex gap-2">
+                  <button className="rounded-xl border px-3 py-2 text-sm hover:bg-slate-50" onClick={()=>{
+                    setArchB(archA); setAreaB(areaA); setHeatB(heatA); setCoolB(coolA);
+                    setCoolModeB(coolModeA);
+                    setCopHeatBaseB(copHeatBaseA); setCopCoolBaseB(copCoolBaseA);
+                    setCopHeatRioB(copHeatRioA); setFreeShareB(freeShareA); setEerFreeB(eerFreeA);
+                    setDeltaEffPerCB(deltaEffPerCA); setDeltaCHWB(deltaCHWA);
+                    setCapexBaseB(capexBaseA); setCapexRioB(capexRioA);
+                  }}>A → B</button>
+                  <button className="rounded-xl border px-3 py-2 text-sm hover:bg-slate-50" onClick={()=>{
+                    setArchA(archB); setAreaA(areaB); setHeatA(heatB); setCoolA(coolB);
+                    setCoolModeA(coolModeB);
+                    setCopHeatBaseA(copHeatBaseB); setCopCoolBaseA(copCoolBaseB);
+                    setCopHeatRioA(copHeatRioB); setFreeShareA(freeShareB); setEerFreeA(eerFreeB);
+                    setDeltaEffPerCA(deltaEffPerCB); setDeltaCHWA(deltaCHWB);
+                    setCapexBaseA(capexBaseB); setCapexRioA(capexRioB);
+                  }}>B → A</button>
+                </div>}>
+                  <ArchetypeSelect value={archB} onChange={(next)=>{ setArchB(next); setAreaB(next.area_m2); setHeatB(next.heat_kwh_m2); setCoolB(next.cool_kwh_m2); }}/>
+                  <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <LabeledNumber label="Fläche [m²]" value={areaB} setValue={setAreaB} step={100} min={500}/>
+                    <LabeledNumber label="Heizbedarf [kWh_th/m²·a]" value={heatB} setValue={setHeatB} step={1} min={5}/>
+                    <LabeledNumber label="Kühlbedarf [kWh_th/m²·a]" value={coolB} setValue={setCoolB} step={1} min={0}/>
+                  </div>
+                </Card>
+
+                <Card title="System · Scenario B">
+                  <div className="mt-1 space-y-3">
+                    <CoolingModeSelect value={coolModeB} onChange={setCoolModeB} />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <LabeledNumber label="COP Heizen (Base)" value={copHeatBaseB} setValue={setCopHeatBaseB} step={0.1} min={1.2}/>
+                      <LabeledNumber label="COP Kühlen (Base)" value={copCoolBaseB} setValue={setCopCoolBaseB} step={0.1} min={1.5}/>
+                      <LabeledNumber label="COP Heizen (System)" value={copHeatRioB} setValue={setCopHeatRioB} step={0.1} min={1.2}/>
+                    </div>
+                    {coolModeB === "hp" ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <LabeledNumber label="Free‑Cooling [%]" value={freeShareB} setValue={setFreeShareB} step={5} min={0} max={80}/>
+                        <LabeledNumber label="EER Free" value={eerFreeB} setValue={setEerFreeB} step={1} min={5}/>
+                        <LabeledNumber label="ΔEffizienz/°C [%]" value={deltaEffPerCB} setValue={setDeltaEffPerCB} step={0.5} min={1} max={6}/>
+                        <LabeledNumber label="ΔCHW vs 7 °C [°C]" value={deltaCHWB} setValue={setDeltaCHWB} step={1} min={4} max={15}/>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <LabeledNumber label="Flow‑Effizienz (EER)" value={flowEER} setValue={setFlowEER} step={1} min={20} max={80}/>
+                      </div>
+                    )}
+                  </div>
+                </Card>
+
+                <Card title="Finanzen · B">
+                  <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <LabeledNumber label="CAPEX Baseline [CHF]" value={capexBaseB} setValue={setCapexBaseB} step={50000} min={0}/>
+                    <LabeledNumber label="CAPEX System [CHF]" value={capexRioB} setValue={setCapexRioB} step={50000} min={0}/>
+                  </div>
+                </Card>
+              </div>
+
+              {/* Results */}
+              <div className="lg:col-span-7 space-y-6">
+                <Card title="Kernergebnisse · A & B">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div>
+                      <div className="mb-2 font-semibold">Scenario A · {coolModeA==="flow"?"Flow":"WP"}</div>
+                      <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 text-sm">
+                        <KPI label="Jährliche Kosten (Base)" value={formatCHF(A.opex_base)} />
+                        <KPI label="Jährliche Kosten (System)" value={formatCHF(A.opex_rio)} />
+                        <KPI label="Ersparnis/Jahr" value={formatCHF(A.annualCHF)} positive />
+                        <KPI label="CO₂ (Base)" value={formatNum(A.co2_base)+" t/a"} />
+                        <KPI label="CO₂ (System)" value={formatNum(A.co2_rio)+" t/a"} />
+                        <KPI label="CO₂‑Ersparnis/Jahr" value={formatNum(A.annualCO2)+" t/a"} positive />
+                      </div>
+                    </div>
+                    <div>
+                      <div className="mb-2 font-semibold">Scenario B · {coolModeB==="flow"?"Flow":"WP"}</div>
+                      <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 text-sm">
+                        <KPI label="Jährliche Kosten (Base)" value={formatCHF(B.opex_base)} />
+                        <KPI label="Jährliche Kosten (System)" value={formatCHF(B.opex_rio)} />
+                        <KPI label="Ersparnis/Jahr" value={formatCHF(B.annualCHF)} positive />
+                        <KPI label="CO₂ (Base)" value={formatNum(B.co2_base)+" t/a"} />
+                        <KPI label="CO₂ (System)" value={formatNum(B.co2_rio)+" t/a"} />
+                        <KPI label="CO₂‑Ersparnis/Jahr" value={formatNum(B.annualCO2)+" t/a"} positive />
+                      </div>
+                    </div>
+                  </div>
+                </Card>
+
+                <Card title="Elektrizität & Cashflow · Scenario A">
+                  <div className="grid gap-6 md:grid-cols-2">
+                    <div className="h-64">
+                      <h4 className="mb-2 font-semibold">Elektrizität (MWh/a)</h4>
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={[
+                          { name: "Heizen", Baseline: A.E_heat_base/1000, "System": A.E_heat_rio/1000 },
+                          { name: "Kühlen", Baseline: A.E_cool_base/1000, "System": A.E_cool_rio/1000 },
+                        ]}>
+                          <XAxis dataKey="name"/><YAxis/><Tooltip/><Legend/>
+                          <Bar dataKey="Baseline"/><Bar dataKey="System"/>
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                    <div className="h-64">
+                      <h4 className="mb-2 font-semibold">Kumulierter Cashflow (CHF)</h4>
+                      <ResponsiveContainer width="100%" height="100%">
+                        <LineChart data={A.cum}>
+                          <CartesianGrid vertical={false}/>
+                          <XAxis dataKey="year"/><YAxis/><Tooltip formatter={(v)=>formatCHF(Number(v))}/>
+                          <Line type="monotone" dataKey="value" dot={false}/>
+                        </LineChart>
+                      </ResponsiveContainer>
+                      <div className="mt-2 text-sm text-slate-600">
+                        {A.paybackYear !== null ? <>Einfacher Payback in Jahr <strong>{A.paybackYear}</strong>.</> : <>Kein Payback in der gewählten Laufzeit.</>}
+                      </div>
+                    </div>
+                  </div>
+                </Card>
+
+                <Card title="Scenario Compare (A vs. B)">
+                  <div className="grid gap-6 md:grid-cols-2">
+                    <div className="h-64">
+                      <h4 className="mb-2 font-semibold">OPEX/Jahr (CHF)</h4>
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={[
+                          { name: "A", Baseline: A.opex_base, "System": A.opex_rio },
+                          { name: "B", Baseline: B.opex_base, "System": B.opex_rio },
+                        ]}>
+                          <XAxis dataKey="name"/><YAxis/><Tooltip formatter={(v)=>formatCHF(Number(v))}/><Legend/>
+                          <Bar dataKey="Baseline"/><Bar dataKey="System"/>
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                    <div className="h-64">
+                      <h4 className="mb-2 font-semibold">CO₂ (t/a)</h4>
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={[
+                          { name: "A", Baseline: A.co2_base, "System": A.co2_rio },
+                          { name: "B", Baseline: B.co2_base, "System": B.co2_rio },
+                        ]}>
+                          <XAxis dataKey="name"/><YAxis/><Tooltip/><Legend/>
+                          <Bar dataKey="Baseline"/><Bar dataKey="System"/>
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+                  <div className="mt-6 overflow-x-auto">
+                    <table className="min-w-full text-sm">
+                      <thead className="border-b bg-slate-50">
+                        <tr>
+                          <th className="px-3 py-2 text-left">Metrik</th>
+                          <th className="px-3 py-2 text-left">A · Base</th>
+                          <th className="px-3 py-2 text-left">A · System</th>
+                          <th className="px-3 py-2 text-left">B · Base</th>
+                          <th className="px-3 py-2 text-left">B · System</th>
+                          <th className="px-3 py-2 text-left">Δ (B−A) System</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <Row label="OPEX [CHF/a]" aBase={formatCHF(A.opex_base)} aRio={formatCHF(A.opex_rio)} bBase={formatCHF(B.opex_base)} bRio={formatCHF(B.opex_rio)} delta={formatCHF(B.opex_rio - A.opex_rio)} />
+                        <Row label="CO₂ [t/a]" aBase={formatNum(A.co2_base)} aRio={formatNum(A.co2_rio)} bBase={formatNum(B.co2_base)} bRio={formatNum(B.co2_rio)} delta={formatNum(B.co2_rio - A.co2_rio)} />
+                        <Row label="Ersparnis/Jahr [CHF]" aBase="–" aRio={formatCHF(A.annualCHF)} bBase="–" bRio={formatCHF(B.annualCHF)} delta={formatCHF(B.annualCHF - A.annualCHF)} />
+                        <Row label="Payback [Jahr]" aBase="–" aRio={A.paybackYear ?? "–"} bBase="–" bRio={B.paybackYear ?? "–"} delta={(B.paybackYear ?? 0) - (A.paybackYear ?? 0) || "–"} />
+                      </tbody>
+                    </table>
+                  </div>
+                </Card>
+
+                <Card title="Bewertung & Empfehlung">
+                  <div className={"rounded-xl p-4 border " + (analyse.tone.includes("positiv") ? "bg-emerald-50 border-emerald-200" : analyse.tone==="Negativ" ? "bg-rose-50 border-rose-200" : "bg-slate-50")}>
+                    <div className="text-base font-semibold mb-1">{analyse.tone}</div>
+                    <p>Bestes Szenario: <strong>Scenario {best.id}</strong>. Jährliche Einsparung: <strong>{formatCHF(best.annualCHF)}</strong>,
+                      CO₂‑Reduktion: <strong>{formatNum(best.annualCO2)} t/a</strong>. {best.paybackYear !== null ? <>Einfacher Payback nach <strong>{best.paybackYear}</strong> Jahren.</> : <>Kein Payback in der gewählten Laufzeit.</>}
+                    </p>
+                  </div>
+                  <div className="mt-4">
+                    <h4 className="font-semibold mb-1">Weitere Optimierungen</h4>
+                    <ul className="list-disc pl-5 text-sm space-y-1 text-slate-700">
+                      <li>Mit Rio‑Therm nahe Raumtemperaturen fahren (ca. 20 °C CHW / 26 °C VL) → maximales Free‑Cooling.</li>
+                      <li>Flow prüfen (adiabat) für sehr hohe Effizienz ohne Kompressor.</li>
+                      <li>Bedarfsgerechte Regelung (Präsenz/Wetter), Teillast‑Optimierung, Monitoring.</li>
+                      <li>Hydraulikwiderstände minimieren, Wartung (WÜ/Filter) sichern.</li>
+                      <li>PV‑Eigenverbrauch für WP/Pumpen erhöhen (Lastverschiebung).</li>
+                    </ul>
+                  </div>
+                </Card>
+
+                <Card title="Annahmen (Kurzüberblick)">
+                  <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+                    <Assumption label="Strompreis" value={priceEl+" CHF/kWh (×"+sensEl.toFixed(2)+")"} />
+                    <Assumption label="CO₂ Strom [t/MWh]" value={effGridCO2.toFixed(3)} />
+                    <Assumption label="A: Modus" value={coolModeA==="flow"?"Flow":"WP"} />
+                    <Assumption label="B: Modus" value={coolModeB==="flow"?"Flow":"WP"} />
+                    <Assumption label="Flow EER" value={String(flowEER)} />
+                    <Assumption label="ΔEffizienz/°C · ΔCHW (WP)" value={deltaEffPerCA+"%·"+deltaCHWA+"° | "+deltaEffPerCB+"%·"+deltaCHWB+"°"} />
+                  </div>
+                  <p className="mt-3 text-xs text-slate-500">© 2025 Erich Keller AG · ROKI Demo. Ergebnisse überschlägig; Entfeuchtung nicht abgebildet.</p>
+                </Card>
+              </div>
+            </div>
+          </section>
+
+          {/* Hilfe-Modal trigger */}
+          <div className="fixed bottom-4 right-4">
+            <button onClick={()=>setShowHelp(true)} className="rounded-full bg-emerald-600 text-white px-4 py-2 shadow">Hilfe</button>
+          </div>
+
+          {/* Hilfe-Modal */}
+          {showHelp && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+              <div className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-2xl bg-white p-6 shadow-xl">
+                <div className="mb-4 flex items-center justify-between">
+                  <h2 className="text-xl font-semibold">Hilfe & Anleitung</h2>
+                  <button onClick={()=>setShowHelp(false)} className="rounded-lg border px-3 py-1 text-sm hover:bg-slate-50" aria-label="Schliessen">Schliessen</button>
+                </div>
+                <div className="space-y-6 text-sm leading-6 text-slate-700">
+                  <section>
+                    <h3 className="mb-1 font-semibold">Gebrauchsanleitung</h3>
+                    <ol className="list-decimal space-y-1 pl-5">
+                      <li>Archetyp wählen oder Fläche/Bedarfe manuell eingeben.</li>
+                      <li>System wählen: <strong>Wärmepumpe</strong> oder <strong>Flow</strong>.</li>
+                      <li>Parameter setzen (bei WP: Free‑Cooling/EER/ΔEffizienz/ΔCHW · bei Flow: EER).</li>
+                      <li>Strompreis & CO₂‑Faktor definieren (ggf. Sensitivitäten).</li>
+                      <li>CAPEX & Laufzeit eingeben, Szenarien A/B vergleichen.</li>
+                      <li>Mit <em>Teilen</em> einen Link mit den aktuellen Parametern kopieren.</li>
+                    </ol>
+                  </section>
+                  <section>
+                    <h3 className="mb-1 font-semibold">Glossar</h3>
+                    <ul className="list-disc space-y-1 pl-5">
+                      <li><strong>Rio‑Therm</strong>: Heizen/Kühlen mit nahe Raumtemperaturen (ca. 20 °C/26 °C) → viel Free‑Cooling.</li>
+                      <li><strong>Flow (adiabat)</strong>: Kaltwassersatz ohne Kältemaschine; sehr hoher EER (ca. 50).</li>
+                      <li><strong>COP/EER</strong>: Effizienzkennzahlen; höher = besser.</li>
+                      <li><strong>Free‑Cooling</strong>: Nutzung von Umweltkälte; EER bestimmt Pumpen-/Ventilatorleistung.</li>
+                      <li><strong>ΔCHW</strong>: Erhöhung der Kaltwasser‑Solltemperatur relativ zu 7 °C (z. B. 20 °C → +13 °C).</li>
+                    </ul>
+                  </section>
+                  <section>
+                    <h3 className="mb-1 font-semibold">Quellen & Annahmen</h3>
+                    <ul className="list-disc space-y-1 pl-5">
+                      <li>Rio‑Therm: 20 °C Kühlen / 26 °C Heizen, hoher Free‑Cooling‑Anteil (Hersteller).</li>
+                      <li>Flow: Kühlung ohne Kältemaschine, Nennleistung 50 kW, COP≈50 (Hersteller).</li>
+                      <li>CH‑Strommix: ~110 g CO₂/kWh (BFE 2024, Verbrauchsmix).</li>
+                      <li>Chiller‑Effizienz: +~4 %/°C bei höherer CHW (konservativ im Tool).</li>
+                    </ul>
+                    <p className="text-xs text-slate-500">Alle Werte parametrierbar; Projekt‑spezifische Mess‑/Simulationsdaten haben Vorrang.</p>
+                  </section>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <footer className="mx-auto max-w-7xl px-4 sm:px-6 py-8 text-sm text-slate-500">
+            <p>© 2025 Erich Keller AG · ROKI Demo</p>
+          </footer>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<FullROKI/>);
+  </script>
+</body>
+</html>
